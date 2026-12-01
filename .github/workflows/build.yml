@@ -1,0 +1,99 @@
+
+name: Build CarLauncher phone test
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Unpack and build phone test APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f project.zip || {
+            echo "::error::project.zip отсутствует в корне репозитория"
+            exit 1
+          }
+
+          rm -rf proj dist
+          mkdir -p proj dist
+          unzip -q project.zip -d proj
+
+          test -f proj/settings.gradle || {
+            echo "::error::В архиве не найден settings.gradle в корне"
+            find proj -maxdepth 3 -type f | sort | head -100
+            exit 1
+          }
+
+          test -f proj/app/src/teyes/AndroidManifest.xml || {
+            echo "::error::Не найден отдельный манифест TEYES flavor"
+            exit 1
+          }
+
+          gradle --no-daemon -p proj clean assemblePhoneDebug assembleTeyesRelease
+
+          APK="$(find proj/app/build/outputs/apk/phone/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$APK" || {
+            echo "::error::Phone debug APK не создан"
+            find proj/app/build/outputs -type f -name '*.apk' -print || true
+            exit 1
+          }
+
+          cp "$APK" dist/CarLauncher-phone-test.apk
+
+      - name: Verify APK signature and phone manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+
+          "$BT/apksigner" verify --verbose --print-certs dist/CarLauncher-phone-test.apk
+          "$BT/aapt" dump badging dist/CarLauncher-phone-test.apk | grep -E "^package:|^sdkVersion:|^targetSdkVersion:"
+
+          if "$BT/aapt" dump xmltree dist/CarLauncher-phone-test.apk AndroidManifest.xml | grep -q 'sharedUserId'; then
+            echo "::error::Phone APK неожиданно содержит sharedUserId"
+            exit 1
+          fi
+
+          ls -lh dist/CarLauncher-phone-test.apk
+
+      - name: Upload phone test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarLauncher-phone-test
+          path: dist/CarLauncher-phone-test.apk
+          if-no-files-found: error
